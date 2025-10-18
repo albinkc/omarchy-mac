@@ -1,7 +1,142 @@
-#!/bin/bash
+#!/usr/bin/env bash
+#
+# omarchy-restart-walker
+#
+# Hybrid restart script that:
+# - On systems using fuzzel (mac-focused UX), simply stops walker and fuzzel (fuzzel is a frontend).
+# - Otherwise (upstream backend/daemon mode) restarts elephant and walker services/daemons.
+#
+# This script is designed to be safely invoked interactively or from root (e.g. pacman hook).
+# When invoked as root it will attempt to restart the user services as the appropriate user
+# (SUDO_USER / owner of $OMARCHY_PATH / owner of this script), using systemd-run when available.
+#
+set -euo pipefail
 
-# Note: This script now manages fuzzel instead of walker for omarchy-mac-menu compatibility
-pkill walker 2>/dev/null || true
-pkill fuzzel 2>/dev/null || true
-# Fuzzel doesn't need a background service like walker did
-echo # Always end in success so we don't terminate further running
+log() {
+  printf '%s: %s\n' "omarchy-restart-walker" "$*"
+}
+
+# Attempt to be polite and not fail the caller when things don't exist.
+_safe_pkill() {
+  if [[ -n "${1:-}" ]]; then
+    pkill -x "$1" >/dev/null 2>&1 || true
+  fi
+}
+
+# Start processes under a specific user context. Prefer systemd-run (transient service),
+# fall back to runuser / sudo / direct invocation depending on availability.
+_start_as_user() {
+  local run_as_user="$1"
+  local run_as_uid="$2"
+
+  local XDG_RUNTIME_DIR="/run/user/${run_as_uid}"
+  local start_cmd='setsid uwsm-app -- elephant >/dev/null 2>&1 & setsid uwsm-app -- walker --gapplication-service >/dev/null 2>&1 &'
+
+  log "Starting elephant/walker for user '${run_as_user}' (uid ${run_as_uid})"
+
+  if command -v systemd-run >/dev/null 2>&1; then
+    # Use numeric UID for --uid to avoid ambiguity
+    log "Using systemd-run to launch as uid ${run_as_uid} (XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR})"
+    # Try to run the start commands inside a transient unit as the target user.
+    if ! systemd-run --uid="${run_as_uid}" --setenv="XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}" --description="Omarchy transient restart" \
+         bash -lc "${start_cmd}"; then
+      log "systemd-run failed; falling back to runuser/sudo/direct methods"
+    else
+      return 0
+    fi
+  fi
+
+  if command -v runuser >/dev/null 2>&1; then
+    log "Using runuser to launch processes"
+    runuser -u "${run_as_user}" -- bash -lc "${start_cmd}" >/dev/null 2>&1 || true
+    return 0
+  fi
+
+  if command -v sudo >/dev/null 2>&1; then
+    log "Using sudo -u to launch processes"
+    sudo -u "${run_as_user}" -H bash -lc "${start_cmd}" >/dev/null 2>&1 || true
+    return 0
+  fi
+
+  # As a last resort, try to run commands directly (only works sensibly if already running as that user)
+  log "No user-session helper (systemd-run/runuser/sudo) available; attempting direct invocation"
+  bash -lc "${start_cmd}" >/dev/null 2>&1 || true
+  return 0
+}
+
+# If fuzzel is present we assume the system runs fuzzel as frontend; walker/elephant
+# persistent services are not required for the menu to work. In that case kill walker and fuzzel.
+if command -v fuzzel >/dev/null 2>&1; then
+  log "Detected 'fuzzel' on PATH — performing fuzzel-friendly restart (stop walker + fuzzel)"
+  _safe_pkill walker
+  _safe_pkill fuzzel
+  # Nothing to restart in background; fuzzel is a GUI frontend and will be started by the user
+  log "fuzzel/walker stopped (if running). Exiting successfully."
+  exit 0
+fi
+
+# Otherwise perform the upstream-style restart of the backend components:
+log "No 'fuzzel' detected — proceeding with backend restart (elephant & walker)."
+
+# Stop existing processes (best-effort)
+_safe_pkill elephant
+_safe_pkill walker
+
+# If run as root (e.g., pacman hook), we must restart the user-session processes as the owning user.
+if [[ $EUID -eq 0 ]]; then
+  # Determine the user to run the services as. Prefer SUDO_USER, then OMARCHY_PATH owner, then script owner.
+  RUN_AS_USER=""
+  if [[ -n "${SUDO_USER:-}" && "${SUDO_USER:-}" != "root" ]]; then
+    RUN_AS_USER="$SUDO_USER"
+  fi
+
+  if [[ -z "${RUN_AS_USER:-}" && -n "${OMARCHY_PATH:-}" && -e "${OMARCHY_PATH}" ]]; then
+    RUN_AS_USER="$(stat -c '%U' "${OMARCHY_PATH}" 2>/dev/null || true)"
+  fi
+
+  if [[ -z "${RUN_AS_USER:-}" ]]; then
+    RUN_AS_USER="$(stat -c '%U' "$0" 2>/dev/null || true)"
+  fi
+
+  # Fallback: if nothing was resolved, prefer root (best-effort).
+  if [[ -z "${RUN_AS_USER:-}" ]]; then
+    RUN_AS_USER="root"
+  fi
+
+  # Resolve UID (numeric). If resolution fails, fall back to 0.
+  if id -u "${RUN_AS_USER}" >/dev/null 2>&1; then
+    RUN_AS_UID="$(id -u "${RUN_AS_USER}")"
+  else
+    log "Could not resolve UID for user '${RUN_AS_USER}'; falling back to uid 0"
+    RUN_AS_UID=0
+    RUN_AS_USER="root"
+  fi
+
+  # Start services as that user (systemd-run/runuser/sudo/direct fallbacks)
+  _start_as_user "${RUN_AS_USER}" "${RUN_AS_UID}"
+
+  log "Backend restart requested as '${RUN_AS_USER}' complete (best-effort)."
+  exit 0
+fi
+
+# If we're not root, simply start the processes in the current user session.
+log "Running as non-root (uid $EUID) — starting elephant/walker in current session (if available)."
+
+if command -v uwsm-app >/dev/null 2>&1; then
+  setsid uwsm-app -- elephant >/dev/null 2>&1 || true &
+  setsid uwsm-app -- walker --gapplication-service >/dev/null 2>&1 || true &
+  log "Launched uwsm-app elephant and walker (background)."
+else
+  # Fallback to direct binaries if uwsm-app is not available
+  if command -v elephant >/dev/null 2>&1; then
+    setsid elephant >/dev/null 2>&1 || true &
+    log "Launched elephant (direct binary)."
+  fi
+  if command -v walker >/dev/null 2>&1; then
+    setsid walker --gapplication-service >/dev/null 2>&1 || true &
+    log "Launched walker (direct binary)."
+  fi
+fi
+
+log "Restart sequence finished (best-effort)."
+exit 0

@@ -1,22 +1,115 @@
 #!/bin/bash
+# Display Hyprland keybindings using fuzzel with improved keycode mapping.
+# Conflict resolution: keep fuzzel UI (mac-friendly) and merge upstream
+# keycode -> symbol mapping improvements so numeric keycodes are resolved.
 
-# A script to display Hyprland keybindings defined in your configuration
-# using walker for an interactive search menu.
+set -euo pipefail
 
-# Fetch dynamic keybindings from Hyprland
-#
-# Also do some pre-processing:
-# - Remove standard Omarchy bin path prefix
-# - Remove uwsm prefix
-# - Map numeric modifier key mask to a textual rendition
-# - Output comma-separated values that the parser can understand
+declare -A KEYCODE_SYM_MAP
+
+# Build a cache mapping numeric keycodes to their symbolic names using xkbcli.
+# This is best-effort: if xkbcli isn't present or fails, we continue without mapping.
+build_keymap_cache() {
+  local keymap
+  if ! keymap="$(xkbcli compile-keymap 2>/dev/null)"; then
+    echo "Warning: xkbcli compile-keymap failed; keycode symbol resolution will be disabled" >&2
+    return 1
+  fi
+
+  while IFS=, read -r code sym; do
+    [[ -z "$code" || -z "$sym" ]] && continue
+    KEYCODE_SYM_MAP["$code"]="$sym"
+  done < <(
+    awk '
+      BEGIN { sec = "" }
+      /xkb_keycodes/ { sec = "codes"; next }
+      /xkb_symbols/  { sec = "syms";  next }
+      sec == "codes" {
+        if (match($0, /<([A-Za-z0-9_]+)>\s*=\s*([0-9]+)\s*;/, m)) code_by_name[m[1]] = m[2]
+      }
+      sec == "syms" {
+        if (match($0, /key\s*<([A-Za-z0-9_]+)>\s*\{\s*\[\s*([^, \]]+)/, m)) sym_by_name[m[1]] = m[2]
+      }
+      END {
+        for (k in code_by_name) {
+          c = code_by_name[k]
+          s = sym_by_name[k]
+          if (c != "" && s != "" && s != "NoSymbol") print c "," s
+        }
+      }
+    ' <<<"$keymap"
+  )
+}
+
+lookup_keycode_cached() {
+  # Returns the symbolic name for a numeric keycode if available (or empty).
+  printf '%s' "${KEYCODE_SYM_MAP[$1]:-}"
+}
+
+# Replace occurrences of "code:<N>" in the stream with the resolved symbol
+# if available. If not available, leave the numeric code as-is.
+parse_keycodes() {
+  while IFS= read -r line; do
+    if [[ "$line" =~ code:([0-9]+) ]]; then
+      local code="${BASH_REMATCH[1]}"
+      local symbol
+      symbol="$(lookup_keycode_cached "$code")"
+      if [[ -n "$symbol" ]]; then
+        echo "${line/code:${code}/$symbol}"
+      else
+        echo "$line"
+      fi
+    else
+      echo "$line"
+    fi
+  done
+}
+
+# Format and pretty-print parsed binding entries
+parse_bindings() {
+  awk -F, '
+{
+    key_combo = $1 " + " $2;
+    gsub(/^[ \t]*\+?[ \t]*/, "", key_combo);
+    gsub(/[ \t]+$/, "", key_combo);
+
+    action = $3;
+
+    if (action == "") {
+        for (i = 4; i <= NF; i++) {
+            action = action $i (i < NF ? "," : "");
+        }
+        sub(/,$/, "", action);
+        gsub(/(^|,)[[:space:]]*exec[[:space:]]*,?/, "", action);
+        gsub(/^[ \t]+|[ \t]+$/, "", action);
+        gsub(/[ \t]+/, " ", key_combo);
+
+        gsub(/&/, "\\&amp;", action);
+        gsub(/</, "\\&lt;", action);
+        gsub(/>/, "\\&gt;", action);
+        gsub(/"/, "\\&quot;", action);
+        gsub(/'"'"'/, "\\&apos;", action);
+    }
+
+    if (action != "") {
+        printf "%-35s → %s\n", key_combo, action;
+    }
+}'
+}
+
+# Produce a flattened list of bindings from Hyprland and normalize fields:
+# - remove local path prefix
+# - normalize both "uwsm app -- " and "uwsm-app -- " variants
+# - convert "key@<code>" into "key,code:<code>" for later resolution
+# - map numeric modmask values into human readable modifiers
 dynamic_bindings() {
-  hyprctl -j binds |
+  hyprctl -j binds 2>/dev/null |
     jq -r '.[] | {modmask, key, keycode, description, dispatcher, arg} | "\(.modmask),\(.key)@\(.keycode),\(.description),\(.dispatcher),\(.arg)"' |
     sed -r \
       -e 's/null//' \
       -e 's,~/.local/share/omarchy/bin/,,' \
       -e 's,uwsm app -- ,,' \
+      -e 's,uwsm-app -- ,,' \
       -e 's/@0//' \
       -e 's/,@/,code:/' \
       -e 's/^0,/,/' \
@@ -37,56 +130,33 @@ dynamic_bindings() {
       -e 's/^77,/SUPER SHIFT CTRL ALT,/'
 }
 
-# Parse and format keybindings
-#
-# `awk` does the heavy lifting:
-# - Set the field separator to a comma ','.
-# - Joins the key combination (e.g., "SUPER + Q").
-# - Joins the command that the key executes.
-# - Prints everything in a nicely aligned format.
-parse_bindings() {
-  awk -F, '
-{
-    # Combine the modifier and key (first two fields)
-    key_combo = $1 " + " $2;
+# Determine a reasonable menu height (used for walker fallback)
+monitor_height=$(hyprctl monitors -j 2>/dev/null | jq -r '.[] | select(.focused == true) | .height' 2>/dev/null || echo 0)
+menu_height=$(( monitor_height > 0 ? monitor_height * 40 / 100 : 300 ))
 
-    # Clean up: strip leading "+" if present, trim spaces
-    gsub(/^[ \t]*\+?[ \t]*/, "", key_combo);
-    gsub(/[ \t]+$/, "", key_combo);
+# Try to build the keymap cache - nonfatal
+if ! build_keymap_cache >/dev/null 2>&1; then
+  # It's OK: parse_keycodes will simply not replace numeric codes
+  true
+fi
 
-    # Use description, if set
-    action = $3;
-
-    if (action == "") {
-        # Reconstruct the command from the remaining fields
-        for (i = 4; i <= NF; i++) {
-            action = action $i (i < NF ? "," : "");
-        }
-
-        # Clean up trailing commas, remove leading "exec, ", and trim
-        sub(/,$/, "", action);
-        gsub(/(^|,)[[:space:]]*exec[[:space:]]*,?/, "", action);
-        gsub(/^[ \t]+|[ \t]+$/, "", action);
-        gsub(/[ \t]+/, " ", key_combo);  # Collapse multiple spaces to one
-
-        # Escape XML entities
-        gsub(/&/, "\\&amp;", action);
-        gsub(/</, "\\&lt;", action);
-        gsub(/>/, "\\&gt;", action);
-        gsub(/"/, "\\&quot;", action);
-        gsub(/'"'"'/, "\\&apos;", action);
-    }
-
-    if (action != "") {
-        printf "%-35s → %s\n", key_combo, action;
-    }
-}'
-}
-
-monitor_height=$(hyprctl monitors -j | jq -r '.[] | select(.focused == true) | .height')
-menu_height=$((monitor_height * 40 / 100))
-
-dynamic_bindings |
-  sort -u |
-  parse_bindings |
-  fuzzel --dmenu --prompt '>' --placeholder "‎ ‎ keybind" --width 80
+# Preferred UI: fuzzel (mac-friendly). If fuzzel is not installed, fall back to walker,
+# otherwise emit to stdout so the user can see the parsed bindings.
+if command -v fuzzel >/dev/null 2>&1; then
+  dynamic_bindings |
+    sort -u |
+    parse_keycodes |
+    parse_bindings |
+    fuzzel --dmenu --prompt '>' --placeholder "‎ ‎ keybind" --width 800
+elif command -v walker >/dev/null 2>&1; then
+  dynamic_bindings |
+    sort -u |
+    parse_keycodes |
+    parse_bindings |
+    walker --dmenu -p 'Keybindings' --width 800 --height "$menu_height"
+else
+  dynamic_bindings |
+    sort -u |
+    parse_keycodes |
+    parse_bindings
+fi

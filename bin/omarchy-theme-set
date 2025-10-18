@@ -1,45 +1,121 @@
 #!/bin/bash
+# Apply an Omarchy theme
+#
+# This file resolves merge conflicts by using the upstream-safe
+# Waybar restart (only restart Waybar if it's running) while
+# still ensuring walker/fuzzel (the menu frontend/backend)
+# is restarted so theme changes are applied in both frontends.
+#
+# Usage:
+#   omarchy-theme-set <theme-name>
+#
+# Note: The menu driver normally avoids calling this when the user
+# cancels (it returns "CNCLD"). We tolerate that token as a no-op
+# for safety, but require a real theme name for normal operation.
 
-if [[ -z $1 && $1 != "CNCLD" ]]; then
+set -euo pipefail
+
+# Require an argument
+if [[ -z "${1:-}" ]]; then
   echo "Usage: omarchy-theme-set <theme-name>"
   exit 1
 fi
 
-THEMES_DIR="$HOME/.config/omarchy/themes/"
-CURRENT_THEME_DIR="$HOME/.config/omarchy/current/theme"
+# If called with the cancel token, do nothing.
+if [[ "${1:-}" == "CNCLD" ]]; then
+  exit 0
+fi
 
+THEMES_DIR="${HOME}/.config/omarchy/themes"
+CURRENT_THEME_DIR="${HOME}/.config/omarchy/current/theme"
+
+# Normalize theme name: strip HTML-like tags, lowercase, spaces -> dashes
 THEME_NAME=$(echo "$1" | sed -E 's/<[^>]+>//g' | tr '[:upper:]' '[:lower:]' | tr ' ' '-')
 THEME_PATH="$THEMES_DIR/$THEME_NAME"
 
-# Check if the theme entered exists
 if [[ ! -d "$THEME_PATH" ]]; then
   echo "Theme '$THEME_NAME' does not exist in $THEMES_DIR"
   exit 1
 fi
 
-# Auto-generate fuzzel.ini if missing (for new themes)
+# Auto-generate fuzzel.ini for the theme if walker.css exists and fuzzel.ini doesn't.
+converter_cmd="omarchy-convert-themes-to-fuzzel"
+converter_path="$HOME/.local/share/omarchy/bin/$converter_cmd"
+
 if [[ ! -f "$THEME_PATH/fuzzel.ini" && -f "$THEME_PATH/walker.css" ]]; then
-  echo "Auto-generating fuzzel.ini for theme $THEME_NAME..."
-  ~/.local/share/omarchy/bin/omarchy-convert-themes-to-fuzzel
+  if command -v "$converter_cmd" >/dev/null 2>&1; then
+    echo "Auto-generating fuzzel.ini for theme '$THEME_NAME' using $converter_cmd..."
+    "$converter_cmd"
+  elif [[ -x "$converter_path" ]]; then
+    echo "Auto-generating fuzzel.ini for theme '$THEME_NAME' using $converter_path..."
+    "$converter_path"
+  else
+    echo "Warning: theme has a walker.css but no fuzzel.ini and converter not found; skipping fuzzel.ini generation" >&2
+  fi
 fi
 
-# Update theme symlinks
+# Ensure parent directory exists and update symlink to current theme
+mkdir -p "$(dirname "$CURRENT_THEME_DIR")"
 ln -nsf "$THEME_PATH" "$CURRENT_THEME_DIR"
 
-# Change background with theme
-omarchy-theme-bg-next
+# Update background (cycles to newly linked theme background)
+if command -v omarchy-theme-bg-next >/dev/null 2>&1; then
+  omarchy-theme-bg-next || true
+fi
 
 # Restart components to apply new theme
-omarchy-restart-waybar
-omarchy-restart-walker  # This now handles fuzzel restart
-omarchy-restart-swayosd
-hyprctl reload
-pkill -SIGUSR2 btop
-makoctl reload
+# Upstream: only restart Waybar if it's running (safe)
+if pgrep -x waybar >/dev/null 2>&1; then
+  if command -v omarchy-restart-waybar >/dev/null 2>&1; then
+    omarchy-restart-waybar || true
+  else
+    # Fallback: try to signal Waybar to reload if no restart helper exists
+    pkill -RTMIN+7 waybar 2>/dev/null || true
+  fi
+fi
 
-# Change gnome, browser, vscode themes
-omarchy-theme-set-terminal
-omarchy-theme-set-gnome
-omarchy-theme-set-eza
-omarchy-theme-set-browser
-omarchy-theme-set-vscode
+# Keep walker/fuzzel restart so fuzzel-based menus pick up changes
+if command -v omarchy-restart-walker >/dev/null 2>&1; then
+  omarchy-restart-walker || true
+else
+  # Minimal fallback: try to kill walker/elephant processes so they get restarted by their service hooks
+  pkill walker 2>/dev/null || true
+  pkill elephant 2>/dev/null || true
+fi
+
+# Other UI pieces
+if command -v omarchy-restart-swayosd >/dev/null 2>&1; then
+  omarchy-restart-swayosd || true
+fi
+
+# Reload Hyprland if available so window decorations / theme-props take effect
+if command -v hyprctl >/dev/null 2>&1; then
+  hyprctl reload || true
+fi
+
+# Signal btop to refresh colors if running
+if pgrep -x btop >/dev/null 2>&1; then
+  pkill -SIGUSR2 btop 2>/dev/null || true
+fi
+
+# Reload notifications daemon if available (mako)
+if command -v makoctl >/dev/null 2>&1; then
+  makoctl reload 2>/dev/null || true
+fi
+
+# Tweak desktop environment / app themes where helpers exist.
+# Call them if present; do not fail the whole script if any are missing.
+for helper in omarchy-theme-set-terminal omarchy-theme-set-gnome omarchy-theme-set-browser \
+              omarchy-theme-set-vscode omarchy-theme-set-cursor omarchy-theme-set-obsidian; do
+  if command -v "$helper" >/dev/null 2>&1; then
+    "$helper" || true
+  fi
+done
+
+# Notify user (best-effort)
+if command -v notify-send >/dev/null 2>&1; then
+  notify-send "Omarchy Theme" "Applied theme: ${THEME_NAME}" -t 2000 || true
+fi
+
+echo "Theme '${THEME_NAME}' applied."
+exit 0

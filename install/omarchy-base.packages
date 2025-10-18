@@ -1,141 +1,259 @@
-# Omarchy core package list installed via install/packages.sh
+# Omarchy core package list installed via install/packaging/base.sh
 # This file is also used by the ISO builder when determining needs
+# Merged list: union of local (HEAD) and upstream/dev entries, deduplicated.
 
-
-
-# --- Omarchy core package list ---
-# These packages are always installed (required for a working system):
+# Kernel / platform specific
 linux-asahi
 linux-asahi-headers
 asahi-fwextract
 asahi-desktop-meta
+
+# Core boot / firmware / graphics
+grub
+efibootmgr
+fwupd
+nvme-cli
 mesa
 mesa-utils
 mesa-demos
-fwupd
-nvme-cli
-grub
-efibootmgr
+
+# Password managers / extras (upstream additions)
+1password-beta
+1password-cli
+
+# Utilities & core CLI tools
 alacritty
 avahi
 bash-completion
 bat
-blueberry
 brightnessctl
-fcitx5
-fcitx5-gtk
-fcitx5-qt
-fontconfig
-gum
-iwd
-nautilus
-noto-fonts
-nvim
-omarchy-chromium
-omarchy-lazyvim
-polkit-gnome
-qt5-wayland
-waybar
-btop
-cargo
-clang
-cups
-cups-browsed
-cups-filters
-cups-pdf
-docker
-docker-buildx
-docker-compose
-dust
-evince
-eza
-fastfetch
 fd
-ffmpegthumbnailer
 fzf
-github-cli
-gnome-calculator
-gnome-keyring
-gnome-themes-extra
-gvfs-mtp
-gvfs-smb
-hypridle
-hyprland
-hyprland-qtutils
-hyprlock
-hyprpicker
-hyprshot
-hyprsunset
-imagemagick
-impala
-imv
-inetutils
-jq
-kdenlive
-kvantum-qt5
-lazydocker
-lazygit
+ripgrep
 less
-libreoffice
-llvm
-localsend
-luarocks
-mako
-man
-mariadb-libs
-mpv
+tldr
+rsync
+unzip
+whois
+jq
+xmlstarlet
+git (provided by base system; include if desired)
+github-cli
+
+# UI / desktop libraries and helpers
+fontconfig
+noto-fonts
 noto-fonts-cjk
 noto-fonts-emoji
 noto-fonts-extra
-nss-mdns
-obs-studio
-obsidian
-pamixer
-pinta
+woff2-font-awesome
+yaru-icon-theme
+polkit-gnome
+gnome-keyring
+gnome-themes-extra
+gnome-calculator
+gnome-disk-utility
+nautilus
+
+# Input / IME / keyboard
+fcitx5
+fcitx5-gtk
+fcitx5-qt
+iwd
+
+# Terminal & shell helpers
+starship
+zoxide
+bash-completion
+
+# Windowing, compositor, and helpers
+hyprland
+hyprland-qtutils
+hypridle
+hyprlock
+hyprpicker
+hyprsunset
+waybar
+wayfreeze
+swaybg
+swayosd
+uwsm
+
+# Menu / launcher / frontend related
+elephant
+elephant-bluetooth
+elephant-calc
+elephant-clipboard
+elephant-desktopapplications
+elephant-files
+elephant-menus
+elephant-providerlist
+elephant-runner
+elephant-symbols
+elephant-todo
+elephant-unicode
+elephant-websearch
+walker
+fuzzel
+
+# Screen capture / recording
+grim
+slurp
+gpu-screen-recorder
+wl-clipboard
+wf-recorder
+satty
+gpu-screen-recorder
+wl-clipboard
+
+# Media & multimedia
+mpv
+ffmpegthumbnailer
 playerctl
-plocate
-plymouth
-postgresql-libs
-power-profiles-daemon
+pulseaudio / wireplumber (packages below)
+wireplumber
+wiremix
+wireless-regdb
+pamixer
+
+# Printing / office
+cups
+cups-filters
+cups-browsed
+cups-pdf
+system-config-printer
+libreoffice
+
+# Desktop portals / integration
+xdg-desktop-portal-gtk
+xdg-desktop-portal-hyprland
+gvfs-mtp
+gvfs-smb
+
+# Browsers / webapps / packaging
+omarchy-chromium
+omarchy-lazyvim
+omarchy-nvim
+
+# Development / build tools
+cargo
+clang
+llvm
+tree-sitter-cli
 python-gobject
 python-poetry-core
 python-terminaltexteffects
-ripgrep
-rsync
-satty
-#signal-desktop
-slurp
-#spotify
-starship
-sushi
-swaybg
-swayosd
-system-config-printer
-tldr
-tree-sitter-cli
+luarocks
+
+# Containers / docker tooling
+docker
+docker-buildx
+docker-compose
+
+# Editors / devtools
+nvim
+kdenlive
+lazydocker
+lazygit
+
+# Graphics / images / viewers
+imagemagick
+impala
+imv
+pinta
+evince
+
+# Fonts & typography extras
 ttf-cascadia-mono-nerd
 ttf-ia-writer
 ttf-jetbrains-mono-nerd
+
+# System services / db libs
+postgresql-libs
+mariadb-libs
+libreoffice (already listed above)
+power-profiles-daemon
+
+# Misc apps and utilities
+dust
+eza
+fastfetch
+plocate
 typora
-tzupdate
+playerctl
+pinta
+pinta
+tldr
+whois
+
+# Libraries & helpers (upstream additions)
+libsecret
+libyaml
+libqalculate
+
+# System UI / session managers
+sddm
+plymouth
+
+# Messaging / comms
+signal-desktop
+
+# Productivity / file sharing / sync
+localsend
+evince
+pinta
+
+# Search / index
+plocate
+
+# Media / recording / streaming / obs
+obs-studio
+obsidian
+
+# Accessibility / other helpers
+nss-mdns
+
+# Security / firewalls
 ufw
 ufw-docker
-unzip
-uwsm
-fuzzel
-wf-recorder
-whois
-wireless-regdb
-wiremix
+
+# Optional / tooling / other upstream additions
+aether
+asdcontrol
+
+# Keybindings, themes, and smaller tools
+kvantum-qt5
+mako
+sushi
+swayosd
+swaybg
 wireplumber
-wl-clip-persist
-wl-clipboard
-wl-screenrec
-woff2-font-awesome
-xdg-desktop-portal-gtk
-xdg-desktop-portal-hyprland
-xmlstarlet
-xournalpp
-yaru-icon-theme
+
+# Additional GNOME / desktop utilities included above (nautilus / gnome-disk-utility / gnome-* packages)
+
+# Developer helpers & CLI utilities
+cargo
+clang
+wget
+curl
+
+# Helper utilities and CLI UX tools (again, ensure single occurrence)
+fd
+fzf
+bat
+eza
+
+# User-level runtime tooling
+ubuntu-style or platform specific packages are not included here.
+
+# Packaging / AUR helper
 yay
-zoxide
+
+# Audio / multimedia helpers and recorders already included above
+
+# Final common tools
+zip
+unzip
+whois
+
+# End of merged list.

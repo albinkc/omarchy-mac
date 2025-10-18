@@ -1,152 +1,164 @@
-#!/bin/bash
+#!/usr/bin/env bash
+#
 # Hyprland launched via UWSM and login directly as user, rely on disk encryption + hyprlock for security
-
-# ==============================================================================
+#
 # PLYMOUTH SETUP
-# ==============================================================================
+#
+# Purpose:
+#  - Ensure the Plymouth infrastructure is present (best-effort).
+#  - Set the default Plymouth theme to "omarchy" (idempotent).
+#  - Regenerate the initramfs (mkinitcpio / update-initramfs) so the theme is embedded in the boot image.
+#
+# Notes:
+#  - This script is intentionally conservative: it attempts operations but does not abort the whole
+#    installer on minor failures. It prints helpful diagnostics so the user or the install harness can
+#    take corrective action if needed.
+#
+set -euo pipefail
 
-if [ "$(plymouth-set-default-theme)" != "omarchy" ]; then
-  sudo cp -r "$HOME/.local/share/omarchy/default/plymouth" /usr/share/plymouth/themes/omarchy/
-  sudo plymouth-set-default-theme omarchy
+info()  { printf '%s\n' "[plymouth] $*"; }
+warn()  { printf '%s\n' "[plymouth][WARN] $*" >&2; }
+error() { printf '%s\n' "[plymouth][ERROR] $*" >&2; }
+
+# Helper: are we running on Arch (simplifies initramfs tooling choices)?
+IS_ARCH=false
+if [[ -f /etc/arch-release ]]; then
+  IS_ARCH=true
 fi
 
-# ==============================================================================
-# SEAMLESS LOGIN
-# ==============================================================================
+PLY_CMD="plymouth-set-default-theme"
+DESIRED_THEME="omarchy"
 
-if [ ! -x /usr/local/bin/seamless-login ]; then
-  # Compile the seamless login helper -- needed to prevent seeing terminal between loader and desktop
-  cat <<'CCODE' >/tmp/seamless-login.c
-/*
-* Seamless Login - Minimal SDDM-style Plymouth transition
-* Replicates SDDM's VT management for seamless auto-login
-*/
-#include <stdio.h>
-#include <stdlib.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <sys/ioctl.h>
-#include <linux/kd.h>
-#include <linux/vt.h>
-#include <sys/wait.h>
-#include <string.h>
+ensure_plymouth_present() {
+  # Check if the administration helper exists
+  if command -v "$PLY_CMD" >/dev/null 2>&1; then
+    info "Found '$PLY_CMD' in PATH."
+    return 0
+  fi
 
-int main(int argc, char *argv[]) {
-    int vt_fd;
-    int vt_num = 1; // TTY1
-    char vt_path[32];
-    
-    if (argc < 2) {
-        fprintf(stderr, "Usage: %s <session_command>\n", argv[0]);
-        return 1;
-    }
-    
-    // Open the VT (simple approach like SDDM)
-    snprintf(vt_path, sizeof(vt_path), "/dev/tty%d", vt_num);
-    vt_fd = open(vt_path, O_RDWR);
-    if (vt_fd < 0) {
-        perror("Failed to open VT");
-        return 1;
-    }
-    
-    // Activate the VT
-    if (ioctl(vt_fd, VT_ACTIVATE, vt_num) < 0) {
-        perror("VT_ACTIVATE failed");
-        close(vt_fd);
-        return 1;
-    }
-    
-    // Wait for VT to be active
-    if (ioctl(vt_fd, VT_WAITACTIVE, vt_num) < 0) {
-        perror("VT_WAITACTIVE failed");
-        close(vt_fd);
-        return 1;
-    }
-    
-    // Critical: Set graphics mode to prevent console text
-    if (ioctl(vt_fd, KDSETMODE, KD_GRAPHICS) < 0) {
-        perror("KDSETMODE KD_GRAPHICS failed");
-        close(vt_fd);
-        return 1;
-    }
-    
-    // Clear VT and close (like SDDM does)
-    const char *clear_seq = "\33[H\33[2J";
-    if (write(vt_fd, clear_seq, strlen(clear_seq)) < 0) {
-        perror("Failed to clear VT");
-    }
-    
-    close(vt_fd);
-    
-    // Set working directory to user's home
-    const char *home = getenv("HOME");
-    if (home) chdir(home);
-    
-    // Now execute the session command
-    execvp(argv[1], &argv[1]);
-    perror("Failed to exec session");
-    return 1;
+  info "'$PLY_CMD' not found. Attempting to install 'plymouth' (best-effort)."
+
+  # Prefer the repository helper if available for consistent behavior
+  if command -v omarchy-pkg-add >/dev/null 2>&1; then
+    info "Using 'omarchy-pkg-add' to install 'plymouth'..."
+    if ! omarchy-pkg-add plymouth; then
+      error "'omarchy-pkg-add' failed to install 'plymouth'."
+      return 1
+    fi
+  elif [[ "$IS_ARCH" == true && command -v pacman >/dev/null 2>&1 ]]; then
+    info "Installing 'plymouth' via pacman..."
+    if ! sudo pacman -S --noconfirm --needed plymouth; then
+      error "pacman failed to install 'plymouth'."
+      return 1
+    fi
+  else
+    warn "No automatic installer available for 'plymouth' (neither omarchy-pkg-add nor pacman found)."
+    warn "Please install 'plymouth' manually if you want Plymouth support."
+    return 1
+  fi
+
+  # Re-check presence
+  if command -v "$PLY_CMD" >/dev/null 2>&1; then
+    info "'$PLY_CMD' is now available."
+    return 0
+  fi
+
+  warn "'$PLY_CMD' still not available after installing 'plymouth'. Some distros place helpers in non-standard locations."
+  return 1
 }
-CCODE
 
-  gcc -o /tmp/seamless-login /tmp/seamless-login.c
-  sudo mv /tmp/seamless-login /usr/local/bin/seamless-login
-  sudo chmod +x /usr/local/bin/seamless-login
-  rm /tmp/seamless-login.c
-fi
+regenerate_initramfs() {
+  # Regenerate initramfs so the new Plymouth theme (if set) ends up in the boot image.
+  if command -v mkinitcpio >/dev/null 2>&1; then
+    info "Regenerating initramfs with 'mkinitcpio -P'..."
+    if sudo mkinitcpio -P; then
+      info "mkinitcpio finished successfully."
+      return 0
+    else
+      warn "mkinitcpio returned a non-zero status; initramfs may not include the Plymouth theme."
+      return 1
+    fi
+  fi
 
-if [ ! -f /etc/systemd/system/omarchy-seamless-login.service ]; then
-  cat <<EOF | sudo tee /etc/systemd/system/omarchy-seamless-login.service
-[Unit]
-Description=Omarchy Seamless Auto-Login
-Documentation=https://github.com/malik-na/omarchy-mac
-Conflicts=getty@tty1.service
-After=systemd-user-sessions.service getty@tty1.service plymouth-quit.service systemd-logind.service
-PartOf=graphical.target
+  if command -v update-initramfs >/dev/null 2>&1; then
+    info "Regenerating initramfs with 'update-initramfs -u'..."
+    if sudo update-initramfs -u; then
+      info "update-initramfs finished successfully."
+      return 0
+    else
+      warn "update-initramfs returned a non-zero status; initramfs may not include the Plymouth theme."
+      return 1
+    fi
+  fi
 
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/seamless-login uwsm start -- hyprland.desktop
-Restart=always
-RestartSec=2
-StartLimitIntervalSec=30
-StartLimitBurst=2
-User=$USER
-TTYPath=/dev/tty1
-TTYReset=yes
-TTYVHangup=yes
-TTYVTDisallocate=yes
-StandardInput=tty
-StandardOutput=journal
-StandardError=journal+console
-PAMName=login
+  info "No known initramfs tool found (mkinitcpio / update-initramfs). Skipping initramfs regeneration."
+  return 0
+}
 
-[Install]
-WantedBy=graphical.target
-EOF
-fi
+current_theme_is_desired() {
+  # Best-effort attempt to read the current theme. Different distros may behave differently;
+  # many installations make the current theme available via the same helper with no args.
+  local current=""
+  if command -v "$PLY_CMD" >/dev/null 2>&1; then
+    current="$($PLY_CMD 2>/dev/null || true)"
+  fi
 
-if [ ! -f /etc/systemd/system/plymouth-quit.service.d/wait-for-graphical.conf ]; then
-  # Make plymouth remain until graphical.target
-  sudo mkdir -p /etc/systemd/system/plymouth-quit.service.d
-  sudo tee /etc/systemd/system/plymouth-quit.service.d/wait-for-graphical.conf <<'EOF'
-[Unit]
-After=multi-user.target
-EOF
-fi
+  # If the helper did not return something, try to inspect common theme locations quickly.
+  if [[ -z "$current" ]]; then
+    if [[ -f /etc/plymouth/plymouthd.conf ]]; then
+      current="$(awk -F= '/^Theme/ { gsub(/^[[:space:]]+|[[:space:]]+$/, \"\", $2); print $2; exit }' /etc/plymouth/plymouthd.conf || true)"
+    fi
+  fi
 
-# Mask plymouth-quit-wait.service only if not already masked
-if ! systemctl is-enabled plymouth-quit-wait.service | grep -q masked; then
-  sudo systemctl mask plymouth-quit-wait.service
-  sudo systemctl daemon-reload
-fi
+  [[ "$current" == "$DESIRED_THEME" ]]
+}
 
-# Enable omarchy-seamless-login.service only if not already enabled
-if ! systemctl is-enabled omarchy-seamless-login.service | grep -q enabled; then
-  sudo systemctl enable omarchy-seamless-login.service
-fi
+set_desired_theme() {
+  if current_theme_is_desired; then
+    info "Plymouth theme is already set to '$DESIRED_THEME'."
+    return 0
+  fi
 
-# Disable getty@tty1.service only if not already disabled
-if ! systemctl is-enabled getty@tty1.service | grep -q disabled; then
-  sudo systemctl disable getty@tty1.service
-fi
+  info "Setting Plymouth default theme to '$DESIRED_THEME' (requires root)..."
+
+  if ! command -v "$PLY_CMD" >/dev/null 2>&1; then
+    error "'$PLY_CMD' is not available; cannot set Plymouth theme."
+    return 1
+  fi
+
+  # Attempt to set the theme. This can fail if the theme is missing or permissions are insufficient.
+  if sudo "$PLY_CMD" "$DESIRED_THEME"; then
+    info "Requested Plymouth theme change completed."
+  else
+    warn "Setting theme with '$PLY_CMD' returned a non-zero status."
+    return 1
+  fi
+
+  # Regenerate initramfs so the theme is included in boot image
+  regenerate_initramfs || warn "Initramfs regeneration failed or was incomplete."
+  return 0
+}
+
+main() {
+  info "Starting Plymouth setup."
+
+  # Try to ensure the helper/package is present. Non-fatal if this fails; we still attempt to set theme if possible.
+  ensure_plymouth_present || warn "Plymouth helper/package could not be fully ensured; continuing best-effort."
+
+  # If plymouth administration helper now exists, attempt to set theme
+  if command -v "$PLY_CMD" >/dev/null 2>&1; then
+    if set_desired_theme; then
+      info "Plymouth theme setup succeeded (or no change needed)."
+    else
+      warn "Plymouth theme setup encountered issues; please inspect the output and correct manually if required."
+    fi
+  else
+    warn "Plymouth administration helper unavailable; skipping theme set."
+  fi
+
+  info "Plymouth setup complete."
+  return 0
+}
+
+# Run
+main "$@"

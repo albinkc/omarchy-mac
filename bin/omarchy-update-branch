@@ -1,33 +1,105 @@
-#!/bin/bash
+#!/usr/bin/env bash
+#
+# omarchy-update-branch
+#
+# Switch the omarchy repo to the requested branch and perform an update.
+# This script:
+#  - creates a snapshot (if available),
+#  - stashes uncommitted changes,
+#  - switches to the requested branch (fetching from origin if needed),
+#  - reapplies the stash (if any),
+#  - triggers the update action.
+#
+# Usage: omarchy-update-branch [main|dev]
+set -euo pipefail
 
-set -e
+program=$(basename "$0")
+
+# Derive OMARCHY_PATH if not provided in environment. The script lives at:
+# <omarchy-root>/bin/omarchy-update-branch
+OMARCHY_PATH="${OMARCHY_PATH:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." >/dev/null 2>&1 && pwd)}"
+
+log()  { printf '%s\n' "$*"; }
+err()  { printf '%s\n' "$*" >&2; }
 
 if (($# == 0)); then
-  echo "Usage: omarchy-verion-branch-set [main|dev]"
+  err "Usage: ${program} [main|dev]"
   exit 1
 fi
 
 branch="$1"
 
-# Snapshot before switching branch
-omarchy-snapshot create || [ $? -eq 127 ]
-
-if ! git -C "$OMARCHY_PATH" diff --quiet || ! git -C "$OMARCHY_PATH" diff --cached --quiet; then
-  stashed=true
-  git -C "$OMARCHY_PATH" stash push -u -m "Autostash before switching to $branch"
-else
-  stashed=false
+# Ensure the repository is accessible
+if ! git -C "$OMARCHY_PATH" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  err "Error: $OMARCHY_PATH does not look like a git repository."
+  exit 2
 fi
 
-# Switch branches
-git -C "$OMARCHY_PATH" switch "$branch"
+log "Preparing to switch '$OMARCHY_PATH' -> branch '$branch'"
 
-# Reapply stash if we made one
-if [[ $stashed == true ]]; then
-  if ! git -C "$OMARCHY_PATH" stash pop; then
-    echo "⚠️ Conflicts when applying stash — stash kept"
+# Create a snapshot if the helper is available (non-fatal)
+if command -v omarchy-snapshot >/dev/null 2>&1; then
+  log "Creating snapshot..."
+  # Don't fail the script if snapshot creation fails
+  omarchy-snapshot create || log "omarchy-snapshot create returned non-zero (continuing)"
+fi
+
+# Detect uncommitted changes and stash them if present
+stashed=false
+if ! git -C "$OMARCHY_PATH" diff --quiet || ! git -C "$OMARCHY_PATH" diff --cached --quiet; then
+  log "Uncommitted changes detected — creating stash..."
+  if git -C "$OMARCHY_PATH" stash push -u -m "Autostash before switching to ${branch}"; then
+    stashed=true
+    log "Changes stashed."
+  else
+    err "Failed to create stash. Aborting to avoid data loss."
+    exit 3
   fi
 fi
 
-# Update the system from the new branch
-omarchy-update-perform
+# Attempt to switch to the requested branch. If it does not exist locally,
+# try fetching it from origin and creating a local branch from it.
+if git -C "$OMARCHY_PATH" switch "$branch" 2>/dev/null; then
+  log "Switched to existing local branch '$branch'."
+else
+  log "Local branch '$branch' not found. Attempting to fetch from origin..."
+  if git -C "$OMARCHY_PATH" fetch origin "$branch:$branch" 2>/dev/null; then
+    log "Fetched branch from origin; switching..."
+    git -C "$OMARCHY_PATH" switch "$branch"
+    log "Switched to '$branch'."
+  else
+    err "Failed to switch to branch '${branch}'. The branch neither exists locally nor could it be fetched from origin."
+    # Try to restore stash so user doesn't lose anything
+    if [[ "$stashed" == "true" ]]; then
+      log "Attempting to reapply the stash to restore working state..."
+      # best-effort: don't fail the script if apply fails
+      git -C "$OMARCHY_PATH" stash pop || log "Stash reapply returned non-zero; the stash should still be available (check git -C \"$OMARCHY_PATH\" stash list)"
+    fi
+    exit 4
+  fi
+fi
+
+# If we created a stash earlier, try to reapply it.
+if [[ "$stashed" == "true" ]]; then
+  log "Reapplying previously created stash..."
+  if git -C "$OMARCHY_PATH" stash pop; then
+    log "Stash applied successfully."
+  else
+    err "⚠️  Conflicts when applying stash — stash kept. Please resolve conflicts in the repository:"
+    err "    git -C \"$OMARCHY_PATH\" status"
+    err "    git -C \"$OMARCHY_PATH\" stash list"
+    # Do not attempt to drop or force anything — leave repository in user's hands
+  fi
+fi
+
+# Trigger the update action for the newly checked-out branch
+if command -v omarchy-update-perform >/dev/null 2>&1; then
+  log "Running omarchy-update-perform..."
+  omarchy-update-perform
+  log "Update action completed."
+else
+  log "omarchy-update-perform not found in PATH. You may need to run the update manually."
+fi
+
+log "Branch update process finished."
+exit 0

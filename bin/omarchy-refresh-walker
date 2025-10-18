@@ -1,6 +1,140 @@
 #!/bin/bash
+# Refresh both fuzzel and walker/elephant configurations and restart the relevant services.
+# Merge resolution: this script ensures mac-specific fuzzel configs and upstream walker/elephant
+# configs are refreshed so both frontends remain functional.
+#
+# Usage: omarchy-refresh-walker
+#
+# Behavior:
+# - Attempts to locate `omarchy-refresh-config` (in PATH, via OMARCHY_PATH, or next to this script).
+# - Runs refresh for a set of known provider config paths (fuzzel, walker, elephant).
+# - Attempts to restart the walker/elephant frontend/backend using `omarchy-restart-walker`.
+# - Never fails the overall run (exit 0) — this is safe for pacman hooks and similar automation.
+# - Prints a short summary of successes/failures.
 
-# Note: This script now manages fuzzel configuration for omarchy-mac-menu compatibility
-omarchy-refresh-config fuzzel/fuzzel.ini
-omarchy-refresh-config fuzzel/fuzzel.theme.ini
-omarchy-restart-walker
+set -euo pipefail
+
+# Helpers
+log()  { printf "%s\n" "${1:-}"; }
+err()  { printf "ERROR: %s\n" "${1:-}" >&2; }
+info() { printf "INFO: %s\n" "${1:-}"; }
+
+# Where this script lives (helps to find sibling helper scripts if needed)
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+
+# Try to determine repository root (parent of bin)
+OM_ROOT="${OMARCHY_PATH:-}"
+if [[ -z "$OM_ROOT" ]]; then
+  # If OMARCHY_PATH not set, assume bin is inside the repo and parent is root
+  OM_ROOT="$(cd "$BIN_DIR/.." >/dev/null 2>&1 && pwd || true)"
+fi
+
+# Candidate locations for the refresh command; prefer an in-PATH binary if available.
+REFRESH_CMD=""
+if command -v omarchy-refresh-config >/dev/null 2>&1; then
+  REFRESH_CMD="$(command -v omarchy-refresh-config)"
+elif [[ -n "$OM_ROOT" && -x "$OM_ROOT/bin/omarchy-refresh-config" ]]; then
+  REFRESH_CMD="$OM_ROOT/bin/omarchy-refresh-config"
+elif [[ -x "$BIN_DIR/omarchy-refresh-config" ]]; then
+  REFRESH_CMD="$BIN_DIR/omarchy-refresh-config"
+fi
+
+# Candidate restart command
+RESTART_CMD=""
+if command -v omarchy-restart-walker >/dev/null 2>&1; then
+  RESTART_CMD="$(command -v omarchy-restart-walker)"
+elif [[ -n "$OM_ROOT" && -x "$OM_ROOT/bin/omarchy-restart-walker" ]]; then
+  RESTART_CMD="$OM_ROOT/bin/omarchy-restart-walker"
+elif [[ -x "$BIN_DIR/omarchy-restart-walker" ]]; then
+  RESTART_CMD="$BIN_DIR/omarchy-restart-walker"
+fi
+
+# Files/paths to refresh (these are passed to omarchy-refresh-config as-is)
+# - fuzzel: mac frontend
+# - walker/elephant: upstream frontends/backends
+TARGETS=(
+  "fuzzel/fuzzel.ini"
+  "fuzzel/fuzzel.theme.ini"
+  "walker/config.toml"
+  "elephant/calc.toml"
+  "elephant/desktopapplications.toml"
+)
+
+# Sanity: print what will be attempted
+info "Refreshing omarchy provider configs for: ${TARGETS[*]}"
+
+# Track results for a friendly summary
+succ=()
+fail=()
+
+# Perform refreshes
+if [[ -n "$REFRESH_CMD" ]]; then
+  info "Using refresh command: $REFRESH_CMD"
+  for t in "${TARGETS[@]}"; do
+    # If the refresh command expects paths relative to the repo root, it should handle that.
+    # We still check if a likely source file exists to warn the user if something looks off.
+    found=false
+    # Try a few likely locations to detect the presence of a source file, but don't require it.
+    if [[ -n "$OM_ROOT" && -f "$OM_ROOT/$t" ]]; then
+      found=true
+    elif [[ -f "$BIN_DIR/../$t" ]]; then
+      found=true
+    fi
+
+    if [[ "$found" == false ]]; then
+      info "Note: couldn't detect a source at $t under repo root — still invoking refresh command in case it's managed elsewhere."
+    fi
+
+    if "$REFRESH_CMD" "$t"; then
+      succ+=("$t")
+      info "Refreshed: $t"
+    else
+      fail+=("$t")
+      err "Failed to refresh: $t"
+    fi
+  done
+else
+  err "omarchy-refresh-config not found (in PATH or under OMARCHY_PATH/bin). Skipping config refreshes."
+  for t in "${TARGETS[@]}"; do
+    fail+=("$t")
+  done
+fi
+
+# Attempt to restart walker/elephant frontend/backend so new configs take effect.
+if [[ -n "$RESTART_CMD" ]]; then
+  info "Restarting walker/elephant using: $RESTART_CMD"
+  if "$RESTART_CMD"; then
+    info "Restart command executed successfully."
+  else
+    err "Restart command returned a non-zero status."
+  fi
+else
+  # Best-effort fallback: try to stop/start common processes if restart helper is missing.
+  info "omarchy-restart-walker not found. Attempting graceful fallback (stop/start) — best-effort."
+  pkill walker 2>/dev/null || true
+  pkill elephant 2>/dev/null || true
+  # Try to relaunch via uwsm-app if available (non-blocking, best-effort)
+  if command -v uwsm-app >/dev/null 2>&1; then
+    setsid uwsm-app -- elephant >/dev/null 2>&1 || true
+    setsid uwsm-app -- walker --gapplication-service >/dev/null 2>&1 || true
+    info "Attempted to relaunch elephant/walker via uwsm-app."
+  else
+    info "uwsm-app not available; please restart walker/elephant manually if needed."
+  fi
+fi
+
+# Summary
+info "Refresh summary:"
+info "  Successes: ${#succ[@]}"
+for s in "${succ[@]}"; do
+  info "    - $s"
+done
+
+info "  Failures: ${#fail[@]}"
+for f in "${fail[@]}"; do
+  info "    - $f"
+done
+
+# Leave exit status 0 so operations that call this script (hooks) don't falsely abort.
+# All failures are reported above.
+exit 0
